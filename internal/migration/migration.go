@@ -26,6 +26,7 @@ var migrations = []Migration{
 	{Version: "006_add_next_retry_at_to_recording_schedules", File: "006_add_next_retry_at_to_recording_schedules.sql"},
 	{Version: "007_add_feed_token_to_users", File: "007_add_feed_token_to_users.sql"},
 	{Version: "008_favorite_auto_recordings", File: "008_favorite_auto_recordings.sql"},
+	{Version: "009_continuation_day", File: "009_continuation_day.sql"},
 }
 
 func Run(ctx context.Context, db *sqlx.DB) error {
@@ -143,6 +144,8 @@ func shouldSkip(ctx context.Context, db *sqlx.DB, version string) (bool, error) 
 		return columnExists(ctx, db, "recording_schedules", "next_retry_at")
 	case "007_add_feed_token_to_users":
 		return columnExists(ctx, db, "users", "feed_token")
+	case "009_continuation_day":
+		return columnExists(ctx, db, "recording_schedules", "continuation_day")
 	case "008_favorite_auto_recordings":
 		return columnExists(ctx, db, "recording_schedules", "auto_recording_key")
 	default:

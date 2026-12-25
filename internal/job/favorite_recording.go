@@ -75,14 +75,18 @@ func (s *Scheduler) syncFavoriteRecordings(ctx context.Context) {
 			slog.Error("[job] favorite recording: fetch schedule failed", "station_id", stationID, "error", err)
 			continue
 		}
+		prior := previousSlotDays(schedule, stationID)
 		for _, group := range schedule {
 			for _, entry := range favoriteScheduleEntries(group["entries"]) {
+				title, _ := entry["title"].(string)
+				ft, _ := entry["ft"].(string)
+				day := prior[slotBoundary{title, ft}]
 				for _, fav := range stationFavorites {
-					start, end, ok := favoriteRecordingTimes(fav, entry, now)
+					start, end, ok := favoriteRecordingTimes(fav, entry, now, day)
 					if !ok {
 						continue
 					}
-					if err := s.enqueueFavoriteRecording(ctx, fav, start, end); err != nil {
+					if err := s.enqueueFavoriteRecording(ctx, fav, start, end, day); err != nil {
 						slog.Error("[job] favorite recording: enqueue failed", "favorite_id", fav.ID, "error", err)
 					}
 				}
@@ -109,7 +113,38 @@ func favoriteScheduleEntries(value interface{}) []map[string]interface{} {
 	}
 }
 
-func favoriteRecordingTimes(fav model.FavoriteProgram, entry map[string]interface{}, now time.Time) (time.Time, time.Time, bool) {
+type slotBoundary struct{ title, timestamp string }
+
+// 番組表の並び順や日別グループに依存せず、同名で切れ目のない翌日の枠だけを対象にする。
+func previousSlotDays(schedule []map[string]interface{}, station string) map[slotBoundary]*int {
+	days := make(map[slotBoundary]*int)
+	for _, group := range schedule {
+		for _, e := range favoriteScheduleEntries(group["entries"]) {
+			if id, _ := e["id"].(string); id != "" && id != station {
+				continue
+			}
+			title, _ := e["title"].(string)
+			ft, _ := e["ft"].(string)
+			to, _ := e["to"].(string)
+			if len(ft) != 14 || len(to) != 14 || ft[:8] == to[:8] {
+				continue
+			}
+			start, a := time.ParseInLocation("20060102150405", ft, radikoLocation)
+			end, b := time.ParseInLocation("20060102150405", to, radikoLocation)
+			if a == nil && b == nil && start.Before(end) && end.Hour() < 5 && end.Sub(start) < 24*time.Hour {
+				day := (int(start.Weekday()) + 6) % 7
+				days[slotBoundary{title, to}] = &day
+			}
+		}
+	}
+	return days
+}
+
+func matchesBroadcastDay(day *int, start time.Time, prior *int) bool {
+	return day == nil || *day == (int(start.In(radikoLocation).Weekday())+6)%7 || (prior != nil && *day == *prior)
+}
+
+func favoriteRecordingTimes(fav model.FavoriteProgram, entry map[string]interface{}, now time.Time, prior *int) (time.Time, time.Time, bool) {
 	if entry["title"] != fav.ProgramTitle {
 		return time.Time{}, time.Time{}, false
 	}
@@ -128,7 +163,7 @@ func favoriteRecordingTimes(fav model.FavoriteProgram, entry map[string]interfac
 	if end.Before(fav.CreatedAt) || !end.After(now.AddDate(0, 0, -7)) || end.After(now.Add(-timefreeAvailabilityDelay)) {
 		return time.Time{}, time.Time{}, false
 	}
-	if fav.BroadcastDay != nil && *fav.BroadcastDay != (int(start.Weekday())+6)%7 {
+	if !matchesBroadcastDay(fav.BroadcastDay, start, prior) {
 		return time.Time{}, time.Time{}, false
 	}
 	// DB の loc=Local と揃えて保存し、Radiko へ渡す際に日本時間へ戻す。
@@ -139,13 +174,13 @@ func favoriteRecordingKey(userID int64, stationID string, start time.Time) strin
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d:%s:%s", userID, stationID, start.In(radikoLocation).Format("20060102150405")))))
 }
 
-func (s *Scheduler) enqueueFavoriteRecording(ctx context.Context, fav model.FavoriteProgram, start, end time.Time) error {
+func (s *Scheduler) enqueueFavoriteRecording(ctx context.Context, fav model.FavoriteProgram, start, end time.Time, prior *int) error {
 	// UNIQUE キーは再起動・複数お気に入り・再走査による二重登録を防ぐ。
 	// 既存の手動予約も同じ放送開始日時なら優先する。キャンセル済みは復活させない。
 	_, err := s.db.ExecContext(ctx, `INSERT INTO recording_schedules
 		(user_id, station_id, program_title, scheduled_start_time, scheduled_end_time,
-		 status, auto_recording_key, created_at, updated_at)
-		SELECT f.user_id, f.station_id, f.program_title, ?, ?, 'pending', ?, NOW(), NOW()
+		 status, auto_recording_key, continuation_day, created_at, updated_at)
+		SELECT f.user_id, f.station_id, f.program_title, ?, ?, 'pending', ?, ?, NOW(), NOW()
 		FROM favorite_programs f
 		LEFT JOIN recording_schedules existing
 		  ON existing.user_id = f.user_id AND existing.station_id = f.station_id
@@ -154,14 +189,13 @@ func (s *Scheduler) enqueueFavoriteRecording(ctx context.Context, fav model.Favo
 		WHERE f.id = ? AND existing.id IS NULL
 		ON DUPLICATE KEY UPDATE scheduled_end_time = IF(recording_schedules.status = 'pending',
 		  VALUES(scheduled_end_time), recording_schedules.scheduled_end_time)`,
-		start, end, favoriteRecordingKey(fav.UserID, fav.StationID, start), start, fav.ID)
+		start, end, favoriteRecordingKey(fav.UserID, fav.StationID, start), prior, start, fav.ID)
 	return err
 }
 
 func matchesFavoriteSchedule(fav model.FavoriteProgram, sc model.RecordingSchedule) bool {
-	day := (int(sc.ScheduledStartTime.In(radikoLocation).Weekday()) + 6) % 7
 	return fav.UserID == sc.UserID && fav.StationID == sc.StationID && fav.ProgramTitle == sc.ProgramTitle &&
-		(fav.BroadcastDay == nil || *fav.BroadcastDay == day)
+		matchesBroadcastDay(fav.BroadcastDay, sc.ScheduledStartTime, sc.ContinuationDay)
 }
 
 func (s *Scheduler) cancelRemovedFavoriteRecordings(ctx context.Context, favorites []model.FavoriteProgram) error {
@@ -312,7 +346,7 @@ func (s *Scheduler) favoriteScheduleStillRegistered(ctx context.Context, sc *mod
 	day := (int(sc.ScheduledStartTime.In(radikoLocation).Weekday()) + 6) % 7
 	err := s.db.GetContext(ctx, &count, `SELECT COUNT(*) FROM favorite_programs
 		WHERE user_id = ? AND station_id = ? AND program_title = ?
-		  AND (broadcast_day IS NULL OR broadcast_day = ?)`, sc.UserID, sc.StationID, sc.ProgramTitle, day)
+		  AND (broadcast_day IS NULL OR broadcast_day IN (?, ?))`, sc.UserID, sc.StationID, sc.ProgramTitle, day, sc.ContinuationDay)
 	return count > 0, err
 }
 

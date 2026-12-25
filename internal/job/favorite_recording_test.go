@@ -84,7 +84,7 @@ func TestFavoriteRecordingTimes(t *testing.T) {
 			if tt.wantDay != nil {
 				tt.fav.BroadcastDay = tt.wantDay
 			}
-			start, end, ok := favoriteRecordingTimes(tt.fav, tt.entry, now)
+			start, end, ok := favoriteRecordingTimes(tt.fav, tt.entry, now, nil)
 			if ok != tt.want {
 				t.Fatalf("matched=%v want=%v start=%v end=%v", ok, tt.want, start, end)
 			}
@@ -95,7 +95,7 @@ func TestFavoriteRecordingTimes(t *testing.T) {
 	}
 	t.Run("registered after broadcast", func(t *testing.T) {
 		fav.CreatedAt = now
-		_, _, ok := favoriteRecordingTimes(fav, favoriteEntry("show", now.Add(-2*time.Hour), now.Add(-time.Hour)), now)
+		_, _, ok := favoriteRecordingTimes(fav, favoriteEntry("show", now.Add(-2*time.Hour), now.Add(-time.Hour)), now, nil)
 		if ok {
 			t.Fatal("must not record broadcasts that ended before registration")
 		}
@@ -122,7 +122,7 @@ func TestSyncFavoriteRecordingsCatchesMissedEpisodesAndFetchesStationOnce(t *tes
 	for _, at := range []time.Time{start} {
 		for i, userID := range []int64{2, 3} {
 			mock.ExpectExec("INSERT INTO recording_schedules").
-				WithArgs(at, at.Add(time.Hour), favoriteRecordingKey(userID, "TBS", at), at, int64(i+1)).
+				WithArgs(at, at.Add(time.Hour), favoriteRecordingKey(userID, "TBS", at), nil, at, int64(i+1)).
 				WillReturnResult(sqlmock.NewResult(int64(i+1), 1))
 		}
 	}
@@ -217,7 +217,7 @@ func expectAutomaticClaim(mock sqlmock.Sqlmock, sc *model.RecordingSchedule, reg
 	if registered {
 		count = 1
 	}
-	mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM favorite_programs").WithArgs(sc.UserID, sc.StationID, sc.ProgramTitle, (int(sc.ScheduledStartTime.In(radikoLocation).Weekday())+6)%7).
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM favorite_programs").WithArgs(sc.UserID, sc.StationID, sc.ProgramTitle, (int(sc.ScheduledStartTime.In(radikoLocation).Weekday())+6)%7, sc.ContinuationDay).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(count))
 }
 
@@ -431,5 +431,28 @@ func TestRecoverCompletedDownloadDoesNotDownloadAgainAfterRestart(t *testing.T) 
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFavoriteSplitAtMidnight(t *testing.T) {
+	midnight := time.Date(2026, 12, 25, 0, 0, 0, 0, radikoLocation)
+	first := favoriteEntry("show", midnight.Add(-time.Hour), midnight)
+	second := favoriteEntry("show", midnight, midnight.Add(time.Hour))
+	days := previousSlotDays([]map[string]interface{}{{"entries": []interface{}{second}}, {"entries": []map[string]interface{}{first}}}, "TBS")
+	day := 3
+	fav := model.FavoriteProgram{ProgramTitle: "show", StationID: "TBS", BroadcastDay: &day}
+	now := midnight.Add(2 * time.Hour)
+	for _, e := range []map[string]interface{}{first, second} {
+		prior := days[slotBoundary{"show", e["ft"].(string)}]
+		start, _, ok := favoriteRecordingTimes(fav, e, now, prior)
+		if !ok || !matchesFavoriteSchedule(fav, model.RecordingSchedule{StationID: "TBS", ProgramTitle: "show", ScheduledStartTime: start, ContinuationDay: prior}) {
+			t.Fatalf("missing slot %v", e)
+		}
+	}
+	if _, _, ok := favoriteRecordingTimes(fav, second, now, nil); ok {
+		t.Fatal("unrelated Friday broadcast matched")
+	}
+	if len(days) != 1 || days[slotBoundary{"other", "20261225000000"}] != nil || len(previousSlotDays([]map[string]interface{}{{"entries": []interface{}{first}}}, "OBC")) != 0 {
+		t.Fatal("unexpected continuation")
 	}
 }
